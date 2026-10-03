@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   View,
   Text,
@@ -17,6 +17,13 @@ import { useAppTheme } from '../context/ThemeContext';
 import { ThemeColors } from '../theme';
 import { emptyFilters, hasActiveFilters, JobFilters } from '../filters';
 import { FilterModal } from '../components/FilterModal';
+import { fetchJobLocations, fetchJobsPage } from '../lib/jobsApi';
+import type { Job } from '../types';
+
+// Jobs are loaded from the database a page at a time as the list scrolls.
+const PAGE_SIZE = 20;
+// Wait for a pause in typing before querying the database for a keyword.
+const SEARCH_DEBOUNCE_MS = 300;
 
 type Props = CompositeScreenProps<
   BottomTabScreenProps<TabParamList, 'JobsList'>,
@@ -24,53 +31,107 @@ type Props = CompositeScreenProps<
 >;
 
 export const JobsListScreen: React.FC<Props> = ({ navigation }) => {
-  const { jobs, loading, loadError, retryLoad } = useJob();
+  const {
+    companies,
+    getOpenRoleCount,
+    loadError: companiesError,
+    retryLoad: retryCompanies,
+  } = useJob();
   const { colors } = useAppTheme();
   const styles = useMemo(() => createStyles(colors), [colors]);
   const [query, setQuery] = useState('');
   const [filters, setFilters] = useState<JobFilters>(emptyFilters);
   const [filterModalVisible, setFilterModalVisible] = useState(false);
 
-  const availableLocations = useMemo(() => {
-    const locs = Array.from(new Set(jobs.map((j) => j.location.split('(')[0].trim())));
-    return locs.sort();
-  }, [jobs]);
+  // Distinct locations for the picker (from the job_locations view)
+  const [availableLocations, setAvailableLocations] = useState<string[]>([]);
+  useEffect(() => {
+    let cancelled = false;
+    fetchJobLocations()
+      .then((locations) => {
+        if (!cancelled) setAvailableLocations(locations);
+      })
+      .catch((err) => console.error(err));
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
+  // Distinct companies (that actually have jobs) for the picker
   const availableCompanies = useMemo(() => {
-    const names = Array.from(new Set(jobs.map((j) => j.companyName)));
+    const names = Array.from(
+      new Set(companies.filter((c) => getOpenRoleCount(c.id) > 0).map((c) => c.name))
+    );
     return names.sort();
-  }, [jobs]);
+  }, [companies, getOpenRoleCount]);
 
-  const filteredJobs = useMemo(() => {
-    const q = query.trim().toLowerCase();
-    return jobs.filter((job) => {
-      if (q) {
-        const matches =
-          job.title.toLowerCase().includes(q) ||
-          job.companyName.toLowerCase().includes(q) ||
-          job.location.toLowerCase().includes(q);
-        if (!matches) return false;
-      }
+  const [debouncedQuery, setDebouncedQuery] = useState(query);
+  useEffect(() => {
+    const timer = setTimeout(() => setDebouncedQuery(query), SEARCH_DEBOUNCE_MS);
+    return () => clearTimeout(timer);
+  }, [query]);
 
-      if (filters.location && !job.location.toLowerCase().includes(filters.location.toLowerCase())) {
-        return false;
-      }
+  // Filtering and pagination run in the database.
+  const [jobs, setJobs] = useState<Job[]>([]);
+  const [total, setTotal] = useState(0);
+  const [pagesLoaded, setPagesLoaded] = useState(0);
+  const [hasLoaded, setHasLoaded] = useState(false);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [pageError, setPageError] = useState<string | null>(null);
+  const [reloadToken, setReloadToken] = useState(0);
+  // Only responses for the latest search/filters may update the list, so a
+  // slow earlier response can never overwrite a newer one.
+  const latestRequest = useRef(0);
 
-      if (filters.company && job.companyName.toLowerCase() !== filters.company.toLowerCase()) {
-        return false;
-      }
+  // First page whenever the search or filters change.
+  useEffect(() => {
+    const requestId = ++latestRequest.current;
+    setPageError(null);
+    setLoadingMore(false);
+    fetchJobsPage({ query: debouncedQuery, filters, page: 1, pageSize: PAGE_SIZE })
+      .then((result) => {
+        if (requestId !== latestRequest.current) return;
+        setJobs(result.jobs);
+        setTotal(result.total);
+        setPagesLoaded(1);
+        setHasLoaded(true);
+      })
+      .catch((err) => {
+        if (requestId !== latestRequest.current) return;
+        setPageError(err instanceof Error ? err.message : 'Failed to load jobs.');
+      });
+  }, [debouncedQuery, filters, reloadToken]);
 
-      if (filters.jobTypes.length > 0 && !filters.jobTypes.includes(job.jobType)) {
-        return false;
-      }
+  // Next page when the list is scrolled near its end.
+  const loadMore = () => {
+    if (!hasLoaded || loadingMore || pageError || jobs.length >= total) return;
+    const requestId = latestRequest.current;
+    setLoadingMore(true);
+    fetchJobsPage({ query: debouncedQuery, filters, page: pagesLoaded + 1, pageSize: PAGE_SIZE })
+      .then((result) => {
+        if (requestId !== latestRequest.current) return;
+        // De-duplicate in case rows shifted between page requests.
+        setJobs((prev) => {
+          const seen = new Set(prev.map((j) => j.id));
+          return [...prev, ...result.jobs.filter((j) => !seen.has(j.id))];
+        });
+        setTotal(result.total);
+        setPagesLoaded((p) => p + 1);
+      })
+      // Not shown as a full-screen error: the loaded jobs stay usable and
+      // scrolling to the end again retries.
+      .catch((err) => console.error(err))
+      .finally(() => {
+        if (requestId === latestRequest.current) setLoadingMore(false);
+      });
+  };
 
-      if (filters.experienceLevels.length > 0 && !filters.experienceLevels.includes(job.experienceLevel)) {
-        return false;
-      }
-
-      return true;
-    });
-  }, [jobs, query, filters]);
+  const loading = !hasLoaded && !pageError;
+  const loadError = pageError || companiesError;
+  const retryLoad = () => {
+    if (pageError) setReloadToken((t) => t + 1);
+    if (companiesError) retryCompanies();
+  };
 
   if (loadError) {
     return (
@@ -105,7 +166,7 @@ export const JobsListScreen: React.FC<Props> = ({ navigation }) => {
       </View>
 
       <View style={styles.summaryRow}>
-        <Text style={styles.resultCount}>{filteredJobs.length} jobs found</Text>
+        <Text style={styles.resultCount}>{total} jobs found</Text>
         <TouchableOpacity style={styles.filterButton} onPress={() => setFilterModalVisible(true)}>
           <Text style={styles.filterButtonText}>
             Filters{hasActiveFilters(filters) ? ' •' : ''}
@@ -113,7 +174,7 @@ export const JobsListScreen: React.FC<Props> = ({ navigation }) => {
         </TouchableOpacity>
       </View>
 
-      {filteredJobs.length === 0 ? (
+      {jobs.length === 0 ? (
         <View style={styles.centered}>
           <Text style={styles.emptyTitle}>No matching jobs found</Text>
           <Text style={styles.emptyText}>Try broadening your search or resetting filters.</Text>
@@ -125,9 +186,14 @@ export const JobsListScreen: React.FC<Props> = ({ navigation }) => {
         </View>
       ) : (
         <FlatList
-          data={filteredJobs}
+          data={jobs}
           keyExtractor={(item) => item.id}
           contentContainerStyle={styles.listContent}
+          onEndReached={loadMore}
+          onEndReachedThreshold={0.5}
+          ListFooterComponent={
+            loadingMore ? <ActivityIndicator style={styles.listFooter} color={colors.primary} /> : null
+          }
           renderItem={({ item }) => (
             <TouchableOpacity
               style={styles.card}
@@ -154,7 +220,7 @@ export const JobsListScreen: React.FC<Props> = ({ navigation }) => {
         onFilterChange={setFilters}
         availableLocations={availableLocations}
         availableCompanies={availableCompanies}
-        resultCount={filteredJobs.length}
+        resultCount={total}
       />
     </View>
   );
@@ -203,6 +269,7 @@ const createStyles = (colors: ThemeColors) => StyleSheet.create({
   },
   filterButtonText: { fontSize: 12, fontWeight: '700', color: colors.primary },
   listContent: { paddingHorizontal: 16, paddingBottom: 24 },
+  listFooter: { marginVertical: 16 },
   card: {
     backgroundColor: colors.surface,
     borderRadius: 14,

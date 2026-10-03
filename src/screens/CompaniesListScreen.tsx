@@ -14,17 +14,9 @@ type Props = CompositeScreenProps<
 >;
 
 export const CompaniesListScreen: React.FC<Props> = ({ navigation }) => {
-  const { companies, jobs, loading, loadError, retryLoad } = useJob();
+  const { companies, getOpenRoleCount, loading, loadError, retryLoad } = useJob();
   const { colors } = useAppTheme();
   const styles = useMemo(() => createStyles(colors), [colors]);
-
-  const openJobCount = useMemo(() => {
-    const counts = new Map<string, number>();
-    jobs.forEach((job) => {
-      counts.set(job.companyId, (counts.get(job.companyId) || 0) + 1);
-    });
-    return counts;
-  }, [jobs]);
 
   if (loadError) {
     return (
@@ -65,7 +57,7 @@ export const CompaniesListScreen: React.FC<Props> = ({ navigation }) => {
           <Text style={styles.companyName}>{item.name}</Text>
           <Text style={styles.headquarters}>{item.headquarters}</Text>
           <Text style={styles.jobCount}>
-            {openJobCount.get(item.id) || 0} open {openJobCount.get(item.id) === 1 ? 'role' : 'roles'}
+            {getOpenRoleCount(item.id)} open {getOpenRoleCount(item.id) === 1 ? 'role' : 'roles'}
           </Text>
         </TouchableOpacity>
       )}

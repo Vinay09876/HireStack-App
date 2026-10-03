@@ -1,17 +1,50 @@
-import React from 'react';
-import { View, Text, FlatList, TouchableOpacity, StyleSheet } from 'react-native';
+import React, { useEffect, useMemo, useState } from 'react';
+import { View, Text, FlatList, TouchableOpacity, StyleSheet, ActivityIndicator } from 'react-native';
 import type { NativeStackScreenProps } from '@react-navigation/native-stack';
 import { useJob } from '../context/JobContext';
 import type { RootStackParamList } from '../navigation/types';
 import { useAppTheme } from '../context/ThemeContext';
 import { ThemeColors } from '../theme';
+import { fetchJobsByIds } from '../lib/jobsApi';
+import type { Job } from '../types';
 
 type Props = NativeStackScreenProps<RootStackParamList, 'Saved'>;
 
 export const SavedJobsScreen: React.FC<Props> = ({ navigation }) => {
-  const { getSavedJobs, currentUser } = useJob();
+  const { savedJobIds, currentUser } = useJob();
   const { colors } = useAppTheme();
   const styles = React.useMemo(() => createStyles(colors), [colors]);
+
+  // Saved jobs are fetched by id; only ids not fetched yet trigger a request,
+  // so un-saving a job (which only removes an id) needs no network round trip.
+  const [savedJobsById, setSavedJobsById] = useState<Map<string, Job>>(new Map());
+  const [requestedIds, setRequestedIds] = useState<Set<string>>(new Set());
+  const [fetching, setFetching] = useState(false);
+
+  useEffect(() => {
+    const missing = savedJobIds.filter((jobId) => !requestedIds.has(jobId));
+    if (missing.length === 0) return;
+    setRequestedIds((prev) => new Set([...prev, ...missing]));
+    setFetching(true);
+    fetchJobsByIds(missing)
+      .then((fetched) => {
+        setSavedJobsById((prev) => {
+          const next = new Map(prev);
+          for (const job of fetched) next.set(job.id, job);
+          return next;
+        });
+      })
+      // Not retried automatically (that would loop on a persistent error);
+      // reopening the screen retries.
+      .catch((err) => console.error(err))
+      .finally(() => setFetching(false));
+  }, [savedJobIds, requestedIds]);
+
+  // Only active jobs come back from the database, as before; in saved order.
+  const savedJobs = useMemo(
+    () => savedJobIds.map((jobId) => savedJobsById.get(jobId)).filter((job): job is Job => job !== undefined),
+    [savedJobIds, savedJobsById]
+  );
 
   if (!currentUser) {
     return (
@@ -22,7 +55,13 @@ export const SavedJobsScreen: React.FC<Props> = ({ navigation }) => {
     );
   }
 
-  const savedJobs = getSavedJobs();
+  if (fetching && savedJobs.length === 0) {
+    return (
+      <View style={styles.centered}>
+        <ActivityIndicator size="large" color={colors.primary} />
+      </View>
+    );
+  }
 
   if (savedJobs.length === 0) {
     return (

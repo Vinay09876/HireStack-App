@@ -1,19 +1,69 @@
-import React from 'react';
-import { View, Text, ScrollView, TouchableOpacity, StyleSheet, Linking, Alert } from 'react-native';
+import React, { useEffect, useState } from 'react';
+import {
+  View,
+  Text,
+  ScrollView,
+  TouchableOpacity,
+  StyleSheet,
+  Linking,
+  Alert,
+  ActivityIndicator,
+} from 'react-native';
 import type { NativeStackScreenProps } from '@react-navigation/native-stack';
 import { useJob } from '../context/JobContext';
 import type { RootStackParamList } from '../navigation/types';
 import { useAppTheme } from '../context/ThemeContext';
 import { ThemeColors } from '../theme';
+import { fetchJobById } from '../lib/jobsApi';
+import type { Job } from '../types';
 
 type Props = NativeStackScreenProps<RootStackParamList, 'JobDetail'>;
 
 export const JobDetailScreen: React.FC<Props> = ({ route }) => {
   const { jobId } = route.params;
-  const { getJobById, isJobSaved, toggleSaveJob, currentUser } = useJob();
+  const { isJobSaved, toggleSaveJob, currentUser } = useJob();
   const { colors } = useAppTheme();
   const styles = React.useMemo(() => createStyles(colors), [colors]);
-  const job = getJobById(jobId);
+
+  // The job is fetched by id (null = doesn't exist or is no longer active).
+  const [job, setJob] = useState<Job | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    setLoading(true);
+    setLoadError(null);
+    fetchJobById(jobId)
+      .then((found) => {
+        if (!cancelled) setJob(found);
+      })
+      .catch((err) => {
+        if (!cancelled) setLoadError(err instanceof Error ? err.message : 'Failed to load job.');
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [jobId]);
+
+  if (loading) {
+    return (
+      <View style={styles.centered}>
+        <ActivityIndicator size="large" color={colors.primary} />
+      </View>
+    );
+  }
+
+  if (loadError) {
+    return (
+      <View style={styles.centered}>
+        <Text style={styles.errorText}>{loadError}</Text>
+      </View>
+    );
+  }
 
   if (!job) {
     return (

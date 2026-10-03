@@ -1,21 +1,46 @@
-import React, { useMemo } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { View, Text, ScrollView, TouchableOpacity, StyleSheet, Linking, Alert } from 'react-native';
 import type { NativeStackScreenProps } from '@react-navigation/native-stack';
 import { useJob } from '../context/JobContext';
 import type { RootStackParamList } from '../navigation/types';
 import { useAppTheme } from '../context/ThemeContext';
 import { ThemeColors } from '../theme';
+import { fetchJobsByCompany } from '../lib/jobsApi';
+import type { Job } from '../types';
 
 type Props = NativeStackScreenProps<RootStackParamList, 'CompanyDetail'>;
 
 export const CompanyDetailScreen: React.FC<Props> = ({ route, navigation }) => {
   const { companyId } = route.params;
-  const { getCompanyById, getJobsByCompany } = useJob();
+  const { getCompanyById, getOpenRoleCount } = useJob();
   const { colors } = useAppTheme();
   const styles = useMemo(() => createStyles(colors), [colors]);
 
   const company = getCompanyById(companyId);
-  const openJobs = getJobsByCompany(companyId);
+
+  // This company's active jobs, newest first.
+  const [openJobs, setOpenJobs] = useState<Job[]>([]);
+  const [jobsLoading, setJobsLoading] = useState(true);
+  const [jobsError, setJobsError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    setJobsLoading(true);
+    setJobsError(null);
+    fetchJobsByCompany(companyId)
+      .then((jobs) => {
+        if (!cancelled) setOpenJobs(jobs);
+      })
+      .catch((err) => {
+        if (!cancelled) setJobsError(err instanceof Error ? err.message : 'Failed to load jobs.');
+      })
+      .finally(() => {
+        if (!cancelled) setJobsLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [companyId]);
 
   if (!company) {
     return (
@@ -56,9 +81,13 @@ export const CompanyDetailScreen: React.FC<Props> = ({ route, navigation }) => {
 
       <View style={styles.section}>
         <Text style={styles.sectionTitle}>
-          Open Positions ({openJobs.length})
+          Open Positions ({jobsLoading ? getOpenRoleCount(companyId) : openJobs.length})
         </Text>
-        {openJobs.length > 0 ? (
+        {jobsLoading ? (
+          <Text style={styles.bodyText}>Loading open positions...</Text>
+        ) : jobsError ? (
+          <Text style={styles.bodyText}>{jobsError}</Text>
+        ) : openJobs.length > 0 ? (
           openJobs.map((job, index) => (
             <TouchableOpacity
               key={job.id}
