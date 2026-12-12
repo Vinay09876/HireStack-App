@@ -5,6 +5,14 @@
 import { supabase } from './supabase';
 import type { JobFilters } from '../filters';
 import type { ExperienceLevel, Job, JobType } from '../types';
+import {
+  AlertCriteria,
+  alertPatternBodies,
+  compatibleExperienceLevels,
+  matchJobsToAlert,
+  searchTerms,
+  termPattern,
+} from './jobMatch';
 
 // Columns needed to render a job card / list row.
 const LIST_COLUMNS =
@@ -92,11 +100,35 @@ export function quoteLogicTreeValue(value: string): string {
   return `"${value.replace(/[\\"]/g, '\\$&')}"`;
 }
 
-/** The `or` filter for the search box: title, company or location contains the text. */
-export function searchOrFilter(query: string): string {
-  const value = quoteLogicTreeValue(toLiteralRegex(query));
-  return `title.imatch.${value},company_name.imatch.${value},location.imatch.${value}`;
+// Postgres word boundaries that also work around symbols such as ".net",
+// "c++", "c#". [[:alnum:]] covers both cases, so it's safe with imatch.
+const pgWholeWord = (body: string) => `(?:^|[^[:alnum:]])${body}(?:$|[^[:alnum:]])`;
+
+/**
+ * The search box, same rules as the website (see jobMatch.ts): one regex per
+ * word, each matched as a whole word, with common spellings treated alike
+ * ("react.js" = "ReactJS" = "React"). A job matches when every word appears
+ * in its title, company, description, requirements or department.
+ *
+ * Words are separate filters rather than one regex with lookaheads: a
+ * lookahead regex over long job descriptions hits the database statement
+ * timeout.
+ */
+export function keywordPatterns(query: string): string[] {
+  return searchTerms(query).map((t) => pgWholeWord(termPattern(t)));
 }
+
+// Jobs whose title, or whose company name, contains every keyword word.
+const titleOrCompanyMatch = (patterns: string[]) =>
+  ['title', 'company_name']
+    .map((column) => `and(${patterns.map((p) => `${column}.imatch.${quoteLogicTreeValue(p)}`).join(',')})`)
+    .join(',');
+
+// The exact complement of titleOrCompanyMatch (both columns are non-null).
+const notTitleOrCompanyMatch = (patterns: string[]) =>
+  `and(${['title', 'company_name']
+    .map((column) => `or(${patterns.map((p) => `${column}.not.imatch.${quoteLogicTreeValue(p)}`).join(',')})`)
+    .join(',')})`;
 
 function filteredListings(
   columns: string,
@@ -106,9 +138,9 @@ function filteredListings(
 ) {
   let request = supabase.from('job_listings').select(columns, options);
 
-  // Search box: title, company or location (as before).
-  const keyword = query.trim();
-  if (keyword) request = request.or(searchOrFilter(keyword));
+  for (const pattern of keywordPatterns(query)) {
+    request = request.regexIMatch('search_text', pattern);
+  }
 
   // Location: substring match.
   if (filters.location) request = request.regexIMatch('location', toLiteralRegex(filters.location));
@@ -134,8 +166,18 @@ function newestFirst<Q extends { order: (column: string, options?: { ascending?:
 export interface JobsPageResult {
   jobs: Job[];
   total: number;
+  /**
+   * With a keyword: how many results have it in the job title or company
+   * name. They come first; the rest only mention it in the description or
+   * requirements. Without a keyword this equals `total`.
+   */
+  titleMatches: number;
 }
 
+/**
+ * A page of jobs, newest first. With a keyword, jobs whose title (or
+ * company) matches it come first, then jobs that only mention it elsewhere.
+ */
 export async function fetchJobsPage({
   query,
   filters,
@@ -148,17 +190,57 @@ export async function fetchJobsPage({
   pageSize: number;
 }): Promise<JobsPageResult> {
   const from = (page - 1) * pageSize;
-  const { data, error, count } = await newestFirst(
-    filteredListings(LIST_COLUMNS, query, filters, { count: 'exact' })
-  ).range(from, from + pageSize - 1);
+  const patterns = keywordPatterns(query);
 
-  if (error) {
-    // Page is past the end (e.g. jobs were deactivated since the total was
-    // shown): no more rows, but return the real total.
-    if (error.code === 'PGRST103') return { jobs: [], total: await countJobs(query, filters) };
-    fail('Failed to load jobs', error);
+  if (patterns.length === 0) {
+    const { data, error, count } = await newestFirst(
+      filteredListings(LIST_COLUMNS, query, filters, { count: 'exact' })
+    ).range(from, from + pageSize - 1);
+    if (error) {
+      // Page is past the end (e.g. jobs were deactivated since the total was
+      // shown): no more rows, but return the real total.
+      if (error.code === 'PGRST103') {
+        const total = await countJobs(query, filters);
+        return { jobs: [], total, titleMatches: total };
+      }
+      fail('Failed to load jobs', error);
+    }
+    return { jobs: toJobs(data), total: count ?? 0, titleMatches: count ?? 0 };
   }
-  return { jobs: toJobs(data), total: count ?? 0 };
+
+  const primary = (columns: string, options?: { count?: 'exact'; head?: boolean }) =>
+    filteredListings(columns, query, filters, options).or(titleOrCompanyMatch(patterns));
+  const secondary = (columns: string, options?: { count?: 'exact'; head?: boolean }) =>
+    filteredListings(columns, query, filters, options).or(notTitleOrCompanyMatch(patterns));
+
+  const [primaryCount, secondaryCount] = await Promise.all([
+    primary('id', { count: 'exact', head: true }),
+    secondary('id', { count: 'exact', head: true }),
+  ]);
+  if (primaryCount.error) fail('Failed to load jobs', primaryCount.error);
+  if (secondaryCount.error) fail('Failed to load jobs', secondaryCount.error);
+  const titleMatches = primaryCount.count ?? 0;
+  const otherMatches = secondaryCount.count ?? 0;
+
+  // This page's slice of [title matches..., other matches...]. Ranges are
+  // only requested when non-empty: PostgREST rejects an offset past the end.
+  const to = from + pageSize; // exclusive
+  const primaryRange: [number, number] = [Math.min(from, titleMatches), Math.min(to, titleMatches)];
+  const secondaryRange: [number, number] = [
+    Math.min(Math.max(from - titleMatches, 0), otherMatches),
+    Math.min(Math.max(to - titleMatches, 0), otherMatches),
+  ];
+  const fetchRange = async (build: typeof primary, [start, end]: [number, number]): Promise<Job[]> => {
+    if (start >= end) return [];
+    const { data, error } = await newestFirst(build(LIST_COLUMNS)).range(start, end - 1);
+    if (error) fail('Failed to load jobs', error);
+    return toJobs(data);
+  };
+  const [primaryJobs, secondaryJobs] = await Promise.all([
+    fetchRange(primary, primaryRange),
+    fetchRange(secondary, secondaryRange),
+  ]);
+  return { jobs: [...primaryJobs, ...secondaryJobs], total: titleMatches + otherMatches, titleMatches };
 }
 
 export async function countJobs(query: string, filters: JobFilters): Promise<number> {
@@ -235,4 +317,60 @@ export async function fetchJobLocations(): Promise<string[]> {
   }
   // Same ordering as the previous client-side Array.prototype.sort().
   return locations.sort();
+}
+
+export interface AlertMatch {
+  job: Job;
+  roleInTitle: boolean;
+  matchedSkills: string[];
+}
+
+/**
+ * Open jobs that match a job alert, best first - the same rules as the
+ * website and the daily alert email (jobMatch.ts). A match needs the target
+ * role or a skill in the job title, so the database pre-filters on titles
+ * (cheap) and the full rules then run on that short list.
+ */
+export async function fetchAlertMatches(
+  alert: AlertCriteria,
+  limit = 50
+): Promise<{ matches: AlertMatch[]; total: number }> {
+  const { role, skills } = alertPatternBodies(alert);
+  const titleConditions = [
+    ...(role.length > 0
+      ? [`and(${role.map((b) => `title.imatch.${quoteLogicTreeValue(pgWholeWord(b))}`).join(',')})`]
+      : []),
+    ...skills.map((s) => `title.imatch.${quoteLogicTreeValue(pgWholeWord(s.body))}`),
+  ];
+  const levels = compatibleExperienceLevels(alert.experienceLevel);
+  if (titleConditions.length === 0 || levels.length === 0) return { matches: [], total: 0 };
+
+  type CandidateRow = JobListingRow & { search_text: string };
+  const candidates: CandidateRow[] = [];
+  for (let from = 0; ; from += MAX_PAGE) {
+    const { data, error } = await newestFirst(
+      supabase
+        .from('job_listings')
+        .select(`${LIST_COLUMNS}, search_text`)
+        .in('experience_level', levels)
+        .or(titleConditions.join(','))
+    ).range(from, from + MAX_PAGE - 1);
+    if (error) fail('Failed to load matching jobs', error);
+    const rows = (data ?? []) as unknown as CandidateRow[];
+    candidates.push(...rows);
+    if (rows.length < MAX_PAGE) break;
+  }
+
+  const ranked = matchJobsToAlert(
+    alert,
+    candidates.map((row) => ({ ...row, text: row.search_text }))
+  );
+  return {
+    total: ranked.length,
+    matches: ranked.slice(0, limit).map((m) => ({
+      job: mapJobListingRow(m.job),
+      roleInTitle: m.roleInTitle,
+      matchedSkills: m.matchedSkills,
+    })),
+  };
 }

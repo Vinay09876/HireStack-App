@@ -74,6 +74,10 @@ export const JobsListScreen: React.FC<Props> = ({ navigation }) => {
   // Filtering and pagination run in the database.
   const [jobs, setJobs] = useState<Job[]>([]);
   const [total, setTotal] = useState(0);
+  // For a keyword search: how many results match in the title (listed
+  // first), and the keyword the loaded results are for.
+  const [titleMatches, setTitleMatches] = useState(0);
+  const [resultQuery, setResultQuery] = useState('');
   const [pagesLoaded, setPagesLoaded] = useState(0);
   const [hasLoaded, setHasLoaded] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
@@ -93,6 +97,8 @@ export const JobsListScreen: React.FC<Props> = ({ navigation }) => {
         if (requestId !== latestRequest.current) return;
         setJobs(result.jobs);
         setTotal(result.total);
+        setTitleMatches(result.titleMatches);
+        setResultQuery(debouncedQuery.trim());
         setPagesLoaded(1);
         setHasLoaded(true);
       })
@@ -158,7 +164,7 @@ export const JobsListScreen: React.FC<Props> = ({ navigation }) => {
       <View style={styles.searchBar}>
         <TextInput
           style={styles.searchInput}
-          placeholder="Search by title, company, or location"
+          placeholder="Search title, skill or company"
           placeholderTextColor={colors.textMuted}
           value={query}
           onChangeText={setQuery}
@@ -166,7 +172,10 @@ export const JobsListScreen: React.FC<Props> = ({ navigation }) => {
       </View>
 
       <View style={styles.summaryRow}>
-        <Text style={styles.resultCount}>{total} jobs found</Text>
+        <Text style={styles.resultCount} numberOfLines={2}>
+          {total} jobs found
+          {resultQuery && total > 0 ? ` · ${titleMatches} with "${resultQuery}" in the title` : ''}
+        </Text>
         <TouchableOpacity style={styles.filterButton} onPress={() => setFilterModalVisible(true)}>
           <Text style={styles.filterButtonText}>
             Filters{hasActiveFilters(filters) ? ' •' : ''}
@@ -194,7 +203,19 @@ export const JobsListScreen: React.FC<Props> = ({ navigation }) => {
           ListFooterComponent={
             loadingMore ? <ActivityIndicator style={styles.listFooter} color={colors.primary} /> : null
           }
-          renderItem={({ item }) => (
+          renderItem={({ item, index }) => (
+            <>
+            {/* Title matches come first; mark where the rest begin. */}
+            {resultQuery !== '' && index === titleMatches && titleMatches < total && (
+              <View style={styles.dividerRow}>
+                <Text style={styles.dividerText}>
+                  {titleMatches === 0
+                    ? `No job titles match "${resultQuery}" - these jobs mention it in the description`
+                    : `Other jobs that mention "${resultQuery}" in the description`}
+                </Text>
+                <View style={styles.dividerLine} />
+              </View>
+            )}
             <TouchableOpacity
               style={styles.card}
               onPress={() => navigation.navigate('JobDetail', { jobId: item.id })}
@@ -209,6 +230,7 @@ export const JobsListScreen: React.FC<Props> = ({ navigation }) => {
                 <Text style={styles.metaText}>{item.experienceLevel}</Text>
               </View>
             </TouchableOpacity>
+            </>
           )}
         />
       )}
@@ -258,7 +280,10 @@ const createStyles = (colors: ThemeColors) => StyleSheet.create({
     paddingHorizontal: 16,
     paddingBottom: 8,
   },
-  resultCount: { fontSize: 12, color: colors.textMuted },
+  resultCount: { fontSize: 12, color: colors.textMuted, flex: 1, marginRight: 10 },
+  dividerRow: { flexDirection: 'row', alignItems: 'center', gap: 8, marginTop: 4, marginBottom: 10 },
+  dividerText: { fontSize: 12, fontWeight: '700', color: colors.textMuted, flexShrink: 1 },
+  dividerLine: { flex: 1, minWidth: 20, height: 1, backgroundColor: colors.border },
   filterButton: {
     borderWidth: 1,
     borderColor: colors.border,

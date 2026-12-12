@@ -34,6 +34,12 @@ export interface Company {
   bannerGradient: string;
 }
 
+export interface JobAlert {
+  role: string;
+  skills: string[];
+  experienceLevel: ExperienceLevel;
+}
+
 export interface UserProfile {
   name: string;
   email: string;

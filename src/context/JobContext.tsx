@@ -4,7 +4,12 @@ import * as WebBrowser from 'expo-web-browser';
 import * as Linking from 'expo-linking';
 import { supabase } from '../lib/supabase';
 import { fetchCompanyJobCounts } from '../lib/jobsApi';
-import { Company, UserProfile } from '../types';
+import { Company, JobAlert, UserProfile } from '../types';
+
+// Password reset happens on the website: the emailed link opens its reset page
+// in the phone's browser, then the user signs in here with the new password.
+// (Must be in Supabase Auth's allowed redirect URLs.)
+const PASSWORD_RESET_URL = 'https://hirestack.vinaycode.com/reset-password';
 
 WebBrowser.maybeCompleteAuthSession();
 
@@ -32,7 +37,11 @@ interface JobContextType {
   signUp: (email: string, password: string, name: string) => Promise<{ error?: string }>;
   signIn: (email: string, password: string) => Promise<{ error?: string }>;
   signInWithGoogle: () => Promise<{ error?: string }>;
+  resetPassword: (email: string) => Promise<{ error?: string }>;
   logout: () => void;
+  jobAlert: JobAlert | null;
+  saveJobAlert: (alert: JobAlert) => Promise<{ error?: string }>;
+  deleteJobAlert: () => Promise<{ error?: string }>;
 }
 
 const emptyProfile: UserProfile = {
@@ -71,6 +80,14 @@ function mapProfileRow(row: any): UserProfile {
   };
 }
 
+function mapJobAlertRow(row: any): JobAlert {
+  return {
+    role: row.role || '',
+    skills: row.skills || [],
+    experienceLevel: row.experience_level,
+  };
+}
+
 const JobContext = createContext<JobContextType | undefined>(undefined);
 
 export const JobProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
@@ -84,6 +101,7 @@ export const JobProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [userProfile, setUserProfile] = useState<UserProfile>(emptyProfile);
   const [currentUser, setCurrentUser] = useState<AuthUser | null>(null);
   const [session, setSession] = useState<Session | null>(null);
+  const [jobAlert, setJobAlert] = useState<JobAlert | null>(null);
 
   // Load companies + their open-role counts on mount (and whenever retryLoad()
   // is called). Both are small (one row per company); job rows themselves are
@@ -136,7 +154,7 @@ export const JobProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   // Load the user's saved jobs + profile whenever their session changes
   const loadUserData = useCallback(async (userId: string) => {
-    const [{ data: savedRows }, { data: profileRow }] = await Promise.all([
+    const [{ data: savedRows }, { data: profileRow }, { data: alertRow }] = await Promise.all([
       // Most recently saved first (deterministic Saved Jobs order).
       supabase
         .from('saved_jobs')
@@ -145,10 +163,37 @@ export const JobProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         .order('created_at', { ascending: false })
         .order('job_id'),
       supabase.from('profiles').select('*').eq('id', userId).maybeSingle(),
+      supabase.from('job_alerts').select('*').eq('user_id', userId).maybeSingle(),
     ]);
 
     setSavedJobIds((savedRows || []).map((r: any) => r.job_id));
-    if (profileRow) setUserProfile(mapProfileRow(profileRow));
+    if (profileRow) {
+      setUserProfile(mapProfileRow(profileRow));
+    } else {
+      // The profile row is normally created by a database trigger at sign-up,
+      // but it can go missing (e.g. profiles rows deleted by hand while the
+      // auth account remains), so recreate it from the auth user.
+      // ignoreDuplicates makes this a no-op if a row appeared in the meantime.
+      // Needs the web repo's migration 004 insert policy.
+      const { data: { user } } = await supabase.auth.getUser();
+      if (user && user.id === userId) {
+        const { data: created, error } = await supabase
+          .from('profiles')
+          .upsert(
+            {
+              id: user.id,
+              name: user.user_metadata?.full_name || user.email?.split('@')[0] || 'User',
+              email: user.email || '',
+            },
+            { onConflict: 'id', ignoreDuplicates: true }
+          )
+          .select()
+          .maybeSingle();
+        if (error) console.error('Failed to recreate missing profile:', error.message);
+        if (created) setUserProfile(mapProfileRow(created));
+      }
+    }
+    setJobAlert(alertRow ? mapJobAlertRow(alertRow) : null);
   }, []);
 
   // Auth session bootstrap + listener
@@ -178,6 +223,7 @@ export const JobProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       setCurrentUser(null);
       setSavedJobIds([]);
       setUserProfile(emptyProfile);
+      setJobAlert(null);
     }
   }, [session, loadUserData]);
 
@@ -216,12 +262,54 @@ export const JobProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const getOpenRoleCount = (companyId: string) => companyJobCounts[companyId] ?? 0;
 
   const signUp = async (email: string, password: string, name: string) => {
-    const { error } = await supabase.auth.signUp({
+    const { data, error } = await supabase.auth.signUp({
       email,
       password,
       options: { data: { full_name: name } },
     });
+    if (error) return { error: error.message };
+    // With email confirmation on, Supabase doesn't reveal an existing account
+    // as an error: it returns a user with no identities instead.
+    if (data.user && data.user.identities?.length === 0) return { error: 'User already registered' };
+    return {};
+  };
+
+  const resetPassword = async (email: string) => {
+    const { error } = await supabase.auth.resetPasswordForEmail(email, { redirectTo: PASSWORD_RESET_URL });
     return { error: error?.message };
+  };
+
+  const saveJobAlert = async (alert: JobAlert) => {
+    if (!currentUser) return { error: 'You must be signed in to save a job alert.' };
+    const previous = jobAlert;
+    setJobAlert(alert);
+    const { error } = await supabase.from('job_alerts').upsert({
+      user_id: currentUser.id,
+      role: alert.role,
+      skills: alert.skills,
+      experience_level: alert.experienceLevel,
+      updated_at: new Date().toISOString(),
+    });
+    if (error) {
+      console.error('Failed to save job alert:', error.message);
+      setJobAlert(previous);
+      return { error: error.message };
+    }
+    return {};
+  };
+
+  // Turns alerts off: with no job_alerts row the daily email skips the user.
+  const deleteJobAlert = async () => {
+    if (!currentUser) return { error: 'You must be signed in.' };
+    const previous = jobAlert;
+    setJobAlert(null);
+    const { error } = await supabase.from('job_alerts').delete().eq('user_id', currentUser.id);
+    if (error) {
+      console.error('Failed to delete job alert:', error.message);
+      setJobAlert(previous);
+      return { error: error.message };
+    }
+    return {};
   };
 
   const signIn = async (email: string, password: string) => {
@@ -285,7 +373,11 @@ export const JobProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         signUp,
         signIn,
         signInWithGoogle,
+        resetPassword,
         logout,
+        jobAlert,
+        saveJobAlert,
+        deleteJobAlert,
       }}
     >
       {children}

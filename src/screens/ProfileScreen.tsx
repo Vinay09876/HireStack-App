@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { View, Text, TextInput, TouchableOpacity, StyleSheet, Alert, KeyboardAvoidingView, Platform } from 'react-native';
 import type { CompositeScreenProps } from '@react-navigation/native';
 import type { BottomTabScreenProps } from '@react-navigation/bottom-tabs';
@@ -19,16 +19,36 @@ type Props = CompositeScreenProps<
 >;
 
 export const ProfileScreen: React.FC<Props> = ({ navigation }) => {
-  const { currentUser, userProfile, savedJobIds, signIn, signUp, signInWithGoogle, logout } = useJob();
+  const { currentUser, userProfile, savedJobIds, signIn, signUp, signInWithGoogle, resetPassword, logout } = useJob();
   const { theme, colors, toggleTheme } = useAppTheme();
   const styles = React.useMemo(() => createStyles(colors), [colors]);
-  const [mode, setMode] = useState<'login' | 'signup'>('login');
+  const [mode, setMode] = useState<'login' | 'signup' | 'forgot'>('login');
   const [name, setName] = useState('');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [googleSubmitting, setGoogleSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  // Sign-up failed because the email already has an account: offer sign-in
+  // and password reset instead of the raw error.
+  const [accountExists, setAccountExists] = useState(false);
+  // Forgot password: the address a reset link was sent to, and the seconds
+  // until another may be requested (Supabase rate-limits these emails).
+  const [resetSentTo, setResetSentTo] = useState<string | null>(null);
+  const [resendIn, setResendIn] = useState(0);
+
+  useEffect(() => {
+    if (resendIn <= 0) return;
+    const timer = setTimeout(() => setResendIn((s) => s - 1), 1000);
+    return () => clearTimeout(timer);
+  }, [resendIn]);
+
+  const switchMode = (next: 'login' | 'signup' | 'forgot') => {
+    setMode(next);
+    setError(null);
+    setAccountExists(false);
+    setResetSentTo(null);
+  };
 
   if (currentUser) {
     return (
@@ -55,8 +75,34 @@ export const ProfileScreen: React.FC<Props> = ({ navigation }) => {
     );
   }
 
+  const sendResetLink = async () => {
+    setError(null);
+    const address = email.trim();
+    if (!address) {
+      setError('Please enter your email address.');
+      return;
+    }
+    setSubmitting(true);
+    const result = await resetPassword(address);
+    setSubmitting(false);
+    if (result.error) {
+      // e.g. "For security purposes, you can only request this after 42 seconds."
+      const wait = /after (\d+) seconds?/i.exec(result.error);
+      if (wait) setResendIn(Number(wait[1]));
+      setError(result.error);
+      return;
+    }
+    setResetSentTo(address);
+    setResendIn(60);
+  };
+
   const handleSubmit = async () => {
     setError(null);
+    setAccountExists(false);
+    if (mode === 'forgot') {
+      await sendResetLink();
+      return;
+    }
     if (!email.trim() || !password.trim() || (mode === 'signup' && !name.trim())) {
       setError('Please fill in all fields.');
       return;
@@ -66,7 +112,14 @@ export const ProfileScreen: React.FC<Props> = ({ navigation }) => {
       mode === 'signup' ? await signUp(email.trim(), password, name.trim()) : await signIn(email.trim(), password);
     setSubmitting(false);
     if (result.error) {
-      setError(result.error);
+      if (mode === 'signup' && /already registered|already exists/i.test(result.error)) {
+        setAccountExists(true);
+        setError(
+          `An account with ${email.trim()} already exists. Sign in instead, or reset your password if you've forgotten it.`
+        );
+      } else {
+        setError(result.error);
+      }
     } else if (mode === 'signup') {
       Alert.alert('Check your email', 'Confirm your email to finish signing up, then sign in.');
       setMode('login');
@@ -82,6 +135,60 @@ export const ProfileScreen: React.FC<Props> = ({ navigation }) => {
       setError(result.error);
     }
   };
+
+  if (mode === 'forgot') {
+    return (
+      <KeyboardAvoidingView style={styles.container} behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
+        <Text style={styles.formTitle}>{resetSentTo ? 'Check your email' : 'Reset your password'}</Text>
+        {resetSentTo ? (
+          <Text style={styles.helpText}>
+            If an account exists for {resetSentTo}, we've sent a link to reset your password. Open it on this
+            phone, choose a new password, then come back and sign in.
+          </Text>
+        ) : (
+          <>
+            <Text style={styles.helpText}>Enter your account email and we'll send you a link to set a new password.</Text>
+            <TextInput
+              style={styles.input}
+              placeholder="Email"
+              placeholderTextColor={colors.textMuted}
+              value={email}
+              onChangeText={setEmail}
+              autoCapitalize="none"
+              keyboardType="email-address"
+            />
+          </>
+        )}
+
+        {error && <Text style={styles.errorText}>{error}</Text>}
+
+        <TouchableOpacity
+          style={[styles.submitButton, (submitting || resendIn > 0) && styles.disabledButton]}
+          onPress={sendResetLink}
+          disabled={submitting || resendIn > 0}
+        >
+          <Text style={styles.submitButtonText}>
+            {submitting
+              ? 'Sending...'
+              : resendIn > 0
+                ? `Resend in ${resendIn}s`
+                : resetSentTo
+                  ? 'Resend link'
+                  : 'Send reset link'}
+          </Text>
+        </TouchableOpacity>
+
+        {resetSentTo && (
+          <TouchableOpacity onPress={() => { setResetSentTo(null); setError(null); }}>
+            <Text style={styles.switchModeText}>Use a different email</Text>
+          </TouchableOpacity>
+        )}
+        <TouchableOpacity onPress={() => switchMode('login')}>
+          <Text style={styles.switchModeText}>Back to Sign In</Text>
+        </TouchableOpacity>
+      </KeyboardAvoidingView>
+    );
+  }
 
   return (
     <KeyboardAvoidingView
@@ -117,7 +224,24 @@ export const ProfileScreen: React.FC<Props> = ({ navigation }) => {
         secureTextEntry
       />
 
+      {mode === 'login' && (
+        <TouchableOpacity onPress={() => switchMode('forgot')} style={styles.forgotLink}>
+          <Text style={styles.forgotLinkText}>Forgot password?</Text>
+        </TouchableOpacity>
+      )}
+
       {error && <Text style={styles.errorText}>{error}</Text>}
+
+      {accountExists && (
+        <View style={styles.accountExistsRow}>
+          <TouchableOpacity style={styles.secondaryButton} onPress={() => switchMode('login')}>
+            <Text style={styles.secondaryButtonText}>Sign in instead</Text>
+          </TouchableOpacity>
+          <TouchableOpacity style={styles.secondaryButton} onPress={() => switchMode('forgot')}>
+            <Text style={styles.secondaryButtonText}>Reset password</Text>
+          </TouchableOpacity>
+        </View>
+      )}
 
       <TouchableOpacity style={styles.submitButton} onPress={handleSubmit} disabled={submitting}>
         <Text style={styles.submitButtonText}>
@@ -125,7 +249,7 @@ export const ProfileScreen: React.FC<Props> = ({ navigation }) => {
         </Text>
       </TouchableOpacity>
 
-      <TouchableOpacity onPress={() => setMode(mode === 'login' ? 'signup' : 'login')}>
+      <TouchableOpacity onPress={() => switchMode(mode === 'login' ? 'signup' : 'login')}>
         <Text style={styles.switchModeText}>
           {mode === 'login' ? "Don't have an account? Sign up" : 'Already have an account? Sign in'}
         </Text>
@@ -242,4 +366,18 @@ const createStyles = (colors: ThemeColors) => StyleSheet.create({
   },
   submitButtonText: { color: '#fff', fontWeight: '700', fontSize: 14 },
   switchModeText: { color: colors.primary, fontSize: 12, textAlign: 'center', marginTop: 16 },
+  helpText: { color: colors.textMuted, fontSize: 13, lineHeight: 19, textAlign: 'center', marginBottom: 16 },
+  disabledButton: { opacity: 0.5 },
+  forgotLink: { alignSelf: 'flex-end', marginTop: -4, marginBottom: 12 },
+  forgotLinkText: { color: colors.primary, fontSize: 12, fontWeight: '600' },
+  accountExistsRow: { flexDirection: 'row', gap: 10, marginBottom: 12 },
+  secondaryButton: {
+    flex: 1,
+    borderWidth: 1,
+    borderColor: colors.primary,
+    borderRadius: 12,
+    paddingVertical: 10,
+    alignItems: 'center',
+  },
+  secondaryButtonText: { color: colors.primary, fontWeight: '700', fontSize: 13 },
 });
